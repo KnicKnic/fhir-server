@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json;
 using EnsureThat;
 using Hl7.Fhir.Model;
 using Hl7.Fhir.Rest;
@@ -24,6 +25,7 @@ using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search.Access;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions.Parsers;
+using Microsoft.Health.Fhir.Core.Features.Search.Vector;
 using Microsoft.Health.Fhir.Core.Models;
 using Expression = Microsoft.Health.Fhir.Core.Features.Search.Expressions.Expression;
 
@@ -132,6 +134,8 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
 
             // Extract the continuation token, filter out the other known query parameters that's not search related.
             // Exclude time travel parameters from evaluation to avoid warnings about unsupported parameters
+            VectorSearchBuilder vectorSearchBuilder = null;
+
             foreach (Tuple<string, string> query in queryParameters?.Where(_ => !_queryHintParameterNames.Contains(_.Item1)) ?? Enumerable.Empty<Tuple<string, string>>())
             {
                 if (query.Item1 == KnownQueryParameterNames.ContinuationToken)
@@ -262,6 +266,12 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                         throw new BadRequestException(Core.Resources.InvalidSearchIncludesCountSpecified);
                     }
                 }
+                else if (TryParseVectorSearchCompanionParameter(query, ref vectorSearchBuilder))
+                {
+                }
+                else if (TryParseVectorSearchParameter(resourceType, query, ref vectorSearchBuilder))
+                {
+                }
                 else
                 {
                     // Parse the search parameters.
@@ -351,6 +361,11 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             }
 
             searchOptions.OnlyIds = onlyIds;
+
+            if (vectorSearchBuilder != null)
+            {
+                searchOptions.VectorSearch = vectorSearchBuilder.Build(_searchParameterDefinitionManager);
+            }
 
             // Check to see if only the count should be returned
             searchOptions.CountOnly = searchParams.Summary == SummaryType.Count;
@@ -708,6 +723,110 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
             });
         }
 
+        private static bool TryParseVectorSearchCompanionParameter(Tuple<string, string> query, ref VectorSearchBuilder builder)
+        {
+            if (!string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorModelId, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorSearchParameterUri, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorK, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorMinScore, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            builder ??= new VectorSearchBuilder();
+
+            if (string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorModelId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(query.Item2, NumberStyles.Integer, CultureInfo.InvariantCulture, out int modelId) || modelId <= 0)
+                {
+                    throw new BadRequestException($"{VectorSearchQueryParameterNames.VectorModelId} must be a positive integer.");
+                }
+
+                builder.EmbeddingModelId = modelId;
+            }
+            else if (string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorSearchParameterUri, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!Uri.TryCreate(query.Item2, UriKind.RelativeOrAbsolute, out Uri searchParameterUri) || string.IsNullOrWhiteSpace(searchParameterUri.OriginalString))
+                {
+                    throw new BadRequestException($"{VectorSearchQueryParameterNames.VectorSearchParameterUri} must be a valid URI or registry key.");
+                }
+
+                builder.SearchParameterUri = searchParameterUri;
+            }
+            else if (string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorK, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(query.Item2, NumberStyles.Integer, CultureInfo.InvariantCulture, out int k) || k <= 0)
+                {
+                    throw new BadRequestException($"{VectorSearchQueryParameterNames.VectorK} must be a positive integer.");
+                }
+
+                builder.K = k;
+            }
+            else if (string.Equals(query.Item1, VectorSearchQueryParameterNames.VectorMinScore, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!decimal.TryParse(query.Item2, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal minScore) || minScore < 0 || minScore > 1)
+                {
+                    throw new BadRequestException($"{VectorSearchQueryParameterNames.VectorMinScore} must be a decimal between 0 and 1.");
+                }
+
+                builder.MinScore = minScore;
+            }
+
+            return true;
+        }
+
+        private static bool TryParseVectorSearchParameter(string resourceType, Tuple<string, string> query, ref VectorSearchBuilder builder)
+        {
+            const string modifierSuffix = ":" + VectorSearchQueryParameterNames.SimilarModifier;
+            if (!query.Item1.EndsWith(modifierSuffix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(resourceType))
+            {
+                throw new BadRequestException(":similar vector search requires a resource-type search endpoint.");
+            }
+
+            if (builder?.HasSimilarParameter == true)
+            {
+                throw new BadRequestException("Only one :similar vector search parameter is supported per request.");
+            }
+
+            string searchParamName = query.Item1.Substring(0, query.Item1.Length - modifierSuffix.Length);
+
+            builder ??= new VectorSearchBuilder();
+            builder.ResourceType = resourceType;
+            builder.SearchParameterName = searchParamName;
+            builder.HasSimilarParameter = true;
+            builder.Embedding = ParseEmbedding(query.Item2);
+
+            return true;
+        }
+
+        private static float[] ParseEmbedding(string value)
+        {
+            if (value.StartsWith("<vector ", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new BadRequestException(":similar expects an externally computed JSON float array, not source text. Run text through the external vectorizer before calling FHIR search.");
+            }
+
+            try
+            {
+                float[] embedding = JsonSerializer.Deserialize<float[]>(value);
+                if (embedding == null || embedding.Length == 0)
+                {
+                    throw new BadRequestException(":similar vector value must be a non-empty JSON float array.");
+                }
+
+                return embedding;
+            }
+            catch (JsonException ex)
+            {
+                throw new BadRequestException($":similar vector value must be a JSON float array. {ex.Message}");
+            }
+        }
+
         private static void ValidateTotalType(TotalType totalType)
         {
             // Estimate is not yet supported.
@@ -946,6 +1065,46 @@ namespace Microsoft.Health.Fhir.Core.Features.Search
                         }
                     }
                 }
+            }
+        }
+
+        private sealed class VectorSearchBuilder
+        {
+            public string ResourceType { get; set; }
+
+            public string SearchParameterName { get; set; }
+
+            public Uri SearchParameterUri { get; set; }
+
+            public bool HasSimilarParameter { get; set; }
+
+            public int? EmbeddingModelId { get; set; }
+
+            public IReadOnlyList<float> Embedding { get; set; }
+
+            public int? K { get; set; }
+
+            public decimal? MinScore { get; set; }
+
+            public VectorSearchQuery Build(ISearchParameterDefinitionManager searchParameterDefinitionManager)
+            {
+                if (!HasSimilarParameter || Embedding == null)
+                {
+                    throw new BadRequestException($"{VectorSearchQueryParameterNames.VectorModelId}, {VectorSearchQueryParameterNames.VectorK}, and {VectorSearchQueryParameterNames.VectorMinScore} can only be used with a :similar search parameter.");
+                }
+
+                if (SearchParameterUri == null)
+                {
+                    SearchParameterInfo searchParameter = searchParameterDefinitionManager.GetSearchParameter(ResourceType, SearchParameterName);
+                    SearchParameterUri = searchParameter.Url;
+                }
+
+                if (!EmbeddingModelId.HasValue)
+                {
+                    throw new BadRequestException($"{VectorSearchQueryParameterNames.VectorModelId} is required for :similar vector search.");
+                }
+
+                return new VectorSearchQuery(ResourceType, SearchParameterUri, EmbeddingModelId.Value, Embedding, K, MinScore);
             }
         }
     }

@@ -31,6 +31,7 @@ using Microsoft.Health.Fhir.Core.Features.Parameters;
 using Microsoft.Health.Fhir.Core.Features.Persistence;
 using Microsoft.Health.Fhir.Core.Features.Search;
 using Microsoft.Health.Fhir.Core.Features.Search.Expressions;
+using Microsoft.Health.Fhir.Core.Features.Search.Vector;
 using Microsoft.Health.Fhir.Core.Models;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema;
 using Microsoft.Health.Fhir.SqlServer.Features.Schema.Model;
@@ -81,6 +82,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
         private readonly ISqlQueryHashCalculator _queryHashCalculator;
         private readonly IFhirDataStore _fhirDataStore;
         private readonly IQueryPlanReuseChecker _queryPlanReuseChecker;
+        private readonly IVectorSearchDataStore _vectorSearchDataStore;
 
         private static readonly string[] NewLineSeparators = ["\r\n", "\n"];
         private static readonly Regex WhitespacePattern = new Regex(@"\s+", RegexOptions.Compiled);
@@ -116,6 +118,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             ICompressedRawResourceConverter compressedRawResourceConverter,
             ISqlQueryHashCalculator queryHashCalculator,
             IQueryPlanReuseChecker queryPlanReuseChecker,
+            IVectorSearchDataStore vectorSearchDataStore,
             ILogger<SqlServerSearchService> logger)
             : base(searchOptionsFactory, fhirDataStore, logger)
         {
@@ -129,6 +132,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             EnsureArg.IsNotNull(queryGeneratorFactory, nameof(queryGeneratorFactory));
             EnsureArg.IsNotNull(requestContextAccessor, nameof(requestContextAccessor));
             EnsureArg.IsNotNull(queryPlanReuseChecker, nameof(queryPlanReuseChecker));
+            EnsureArg.IsNotNull(vectorSearchDataStore, nameof(vectorSearchDataStore));
             EnsureArg.IsNotNull(logger, nameof(logger));
 
             _sqlServerDataStoreConfiguration = EnsureArg.IsNotNull(sqlServerDataStoreConfiguration?.Value, nameof(sqlServerDataStoreConfiguration));
@@ -145,6 +149,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             _sqlRetryService = sqlRetryService;
             _queryHashCalculator = queryHashCalculator;
             _queryPlanReuseChecker = queryPlanReuseChecker;
+            _vectorSearchDataStore = vectorSearchDataStore;
             _logger = logger;
 
             _schemaInformation = schemaInformation;
@@ -437,6 +442,37 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
 
             Stopwatch stopwatch = Stopwatch.StartNew();
             Expression searchExpression = sqlSearchOptions.Expression;
+            IReadOnlyDictionary<string, decimal> vectorScoreByResourceId = null;
+
+            if (sqlSearchOptions.VectorSearch != null)
+            {
+                if (sqlSearchOptions.CountOnly)
+                {
+                    throw new SearchOperationNotSupportedException(":similar vector search does not support _summary=count or _count=0.");
+                }
+
+                var vectorResults = await _vectorSearchDataStore.SearchAsync(
+                    new VectorSearchRequest(
+                        sqlSearchOptions.VectorSearch.ResourceType,
+                        sqlSearchOptions.VectorSearch.SearchParameterUri,
+                        sqlSearchOptions.VectorSearch.EmbeddingModelId,
+                        sqlSearchOptions.VectorSearch.Embedding,
+                        sqlSearchOptions.VectorSearch.K ?? sqlSearchOptions.MaxItemCount,
+                        sqlSearchOptions.VectorSearch.MinScore),
+                    cancellationToken);
+
+                if (vectorResults.Count == 0)
+                {
+                    return SearchResult.Empty(sqlSearchOptions.UnsupportedSearchParams);
+                }
+
+                vectorScoreByResourceId = vectorResults
+                    .GroupBy(result => result.ResourceKey.Id)
+                    .ToDictionary(group => group.Key, group => group.Max(result => result.Score), StringComparer.Ordinal);
+
+                Expression vectorIdExpression = BuildResourceIdExpression(vectorScoreByResourceId.Keys);
+                searchExpression = searchExpression == null ? vectorIdExpression : Expression.And(searchExpression, vectorIdExpression);
+            }
 
             // AND in the continuation token
             if (!string.IsNullOrWhiteSpace(sqlSearchOptions.ContinuationToken) && !sqlSearchOptions.CountOnly)
@@ -510,7 +546,7 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
             // Reads by resource ids is handled directly via GetAsync().
             // Search result is set only on success, otherwise it is null.
             // SqlServerFhirDataStore uses the same retry class, so it is not needed to call this inside _sqlRetryService.ExecuteSql down below.
-            if (await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
+            if (sqlSearchOptions.VectorSearch == null && await GetResourcesByIdsAsync(expression, clonedSearchOptions, _fhirDataStore, cancellationToken) is SearchResult result)
             {
                 _logger.LogInformation("Get resources by ids was handled via GetAsync()");
                 return result;
@@ -849,7 +885,39 @@ namespace Microsoft.Health.Fhir.SqlServer.Features.Search
                 true); // this enables reads from replicas
 
             _logger.LogInformation("Search completed in {ElapsedMilliseconds}ms, query cache enabled: {QueryCacheEnabled}.", stopwatch.ElapsedMilliseconds, reuseQueryPlans);
-            return searchResult;
+            return vectorScoreByResourceId == null ? searchResult : ReorderByVectorScore(searchResult, vectorScoreByResourceId);
+        }
+
+        private static SearchParameterExpression BuildResourceIdExpression(IEnumerable<string> resourceIds)
+        {
+            var idParameter = new SearchParameterInfo(SearchParameterNames.Id, SearchParameterNames.Id);
+            Expression[] idExpressions = resourceIds
+                .Select(resourceId => Expression.StringEquals(FieldName.TokenCode, null, resourceId, false))
+                .ToArray();
+
+            Expression idExpression = idExpressions.Length == 1 ? idExpressions[0] : Expression.Or(idExpressions);
+            return Expression.SearchParameter(idParameter, idExpression);
+        }
+
+        private static SearchResult ReorderByVectorScore(SearchResult searchResult, IReadOnlyDictionary<string, decimal> vectorScoreByResourceId)
+        {
+            var reorderedResults = searchResult.Results
+                .OrderByDescending(result => result.SearchEntryMode == SearchEntryMode.Match && vectorScoreByResourceId.TryGetValue(result.Resource.ResourceId, out decimal score) ? score : decimal.MinValue)
+                .ThenBy(result => result.Resource.ResourceSurrogateId)
+                .ToList();
+
+            return new SearchResult(
+                reorderedResults,
+                searchResult.ContinuationToken,
+                searchResult.SortOrder,
+                searchResult.UnsupportedSearchParameters,
+                searchResult.SearchIssues,
+                searchResult.IncludesContinuationToken)
+            {
+                TotalCount = searchResult.TotalCount,
+                MaxResourceSurrogateId = searchResult.MaxResourceSurrogateId,
+                ReindexResult = searchResult.ReindexResult,
+            };
         }
 
         private static bool ContainsGlobalEndSurrogateId(SqlSearchOptions options)

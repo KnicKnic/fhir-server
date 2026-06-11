@@ -73,6 +73,95 @@
                 "reveal": "silent"
             },
             "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "vector-search-docker-test",
+            "command": "pwsh",
+            "type": "shell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/test/VectorSearchDocker/run-vector-search-docker-test.ps1"
+            ],
+            "group": "test",
+            "presentation": {
+                "reveal": "always"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "vector-search-load-data",
+            "command": "pwsh",
+            "type": "shell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/test/VectorSearchDocker/invoke-vector-sql-file.ps1",
+                "-SqlFile",
+                "01-load-vector-data.sql"
+            ],
+            "group": "test",
+            "presentation": {
+                "reveal": "always"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "vector-search-query-data",
+            "command": "pwsh",
+            "type": "shell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/test/VectorSearchDocker/invoke-vector-sql-file.ps1",
+                "-SqlFile",
+                "02-query-vector-data.sql"
+            ],
+            "group": "test",
+            "presentation": {
+                "reveal": "always"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "vector-search-fhir-query",
+            "command": "pwsh",
+            "type": "shell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/test/VectorSearchDocker/invoke-fhir-similar-search.ps1"
+            ],
+            "group": "test",
+            "presentation": {
+                "reveal": "always"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "vector-search-fhir-setup-data",
+            "command": "pwsh",
+            "type": "shell",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/test/VectorSearchDocker/setup-fhir-vector-data.ps1"
+            ],
+            "group": "test",
+            "presentation": {
+                "reveal": "always"
+            },
+            "problemMatcher": []
         }
     ]
 }
